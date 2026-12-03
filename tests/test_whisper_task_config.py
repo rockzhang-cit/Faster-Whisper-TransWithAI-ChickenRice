@@ -16,6 +16,7 @@ from faster_whisper_transwithai_chickenrice.infer import (
     Inference,
     Segment,
     SpeechSpan,
+    clips_by_chunk,
     create_contiguous_chunks,
     enforce_segment_timeline,
     vad_segments_to_clip_timestamps,
@@ -129,6 +130,30 @@ class SmartSplitTests(unittest.TestCase):
         self.assertEqual(chunks[0], AudioChunk(0, 0.0, 23.0))
         self.assertEqual(chunks[1], AudioChunk(1, 23.0, 40.0))
 
+    def test_clips_by_chunk_clips_spans_to_their_chunk(self) -> None:
+        spans = [SpeechSpan(0.0, 8.0), SpeechSpan(12.0, 20.0), SpeechSpan(26.0, 35.0)]
+        chunks = [AudioChunk(0, 0.0, 23.0), AudioChunk(1, 23.0, 40.0)]
+
+        clips = clips_by_chunk(spans, chunks)
+
+        self.assertEqual(
+            clips[0], [{"start": 0.0, "end": 8.0}, {"start": 12.0, "end": 20.0}]
+        )
+        # The span crossing the split point is trimmed into the second chunk.
+        self.assertEqual(clips[1], [{"start": 3.0, "end": 12.0}])
+
+    def test_chunk_clip_timestamps_rejects_clip_ending_on_chunk_end(self) -> None:
+        chunk = AudioChunk(0, 0.0, 23.0)
+
+        self.assertIsNone(
+            Inference._chunk_clip_timestamps(chunk, {0: [{"start": 12.0, "end": 23.0}]})
+        )
+        self.assertIsNone(Inference._chunk_clip_timestamps(chunk, {}))
+        self.assertEqual(
+            Inference._chunk_clip_timestamps(chunk, {0: [{"start": 12.0, "end": 20.0}]}),
+            [{"start": 12.0, "end": 20.0}],
+        )
+
     def test_enforce_segment_timeline_caps_and_removes_overlaps(self) -> None:
         segments = [
             Segment(start=1_000, end=30_000, text="first"),
@@ -140,7 +165,7 @@ class SmartSplitTests(unittest.TestCase):
 
         self.assertEqual(normalized, [Segment(start=1_000, end=21_000, text="first")])
 
-    def test_smart_chunk_transcription_runs_internal_vad_per_chunk(self) -> None:
+    def test_smart_chunk_transcription_uses_precomputed_clips(self) -> None:
         inference = Inference.__new__(Inference)
         inference.generation_config = {
             "language": "ja",
@@ -172,13 +197,81 @@ class SmartSplitTests(unittest.TestCase):
             segments, info = inference._transcribe_smart_chunks(model, task)
 
         self.assertEqual(len(model.calls), 3)
-        self.assertTrue(all(call_config["vad_filter"] for _length, call_config in model.calls))
-        self.assertNotIn("clip_timestamps", model.calls[0][1])
+        # The trailing chunk's speech stops 1s before the split point, so its
+        # pre-computed clips replace the internal VAD.
+        self.assertFalse(model.calls[0][1]["vad_filter"])
+        self.assertEqual(model.calls[0][1]["clip_timestamps"], [{"start": 0.0, "end": 1.0}])
+        # Chunks whose speech reaches the split point fall back to the internal
+        # VAD because a clip ending exactly on the chunk end is never reached.
+        self.assertTrue(model.calls[1][1]["vad_filter"])
+        self.assertNotIn("clip_timestamps", model.calls[1][1])
+        self.assertTrue(model.calls[2][1]["vad_filter"])
         self.assertEqual(segments[0], Segment(start=0, end=500, text="chunk 1"))
         self.assertEqual(segments[1], Segment(start=2_000, end=2_500, text="chunk 2"))
         self.assertEqual(segments[2], Segment(start=4_000, end=4_500, text="chunk 3"))
         self.assertEqual(info.duration, 5.0)
         self.assertEqual(info.duration_after_vad, 1.5)
+
+    def test_smart_chunk_offsets_survive_internal_vad_remapping(self) -> None:
+        """Segments from a chunk must land at chunk.start + in-chunk speech offset.
+
+        faster-whisper's internal VAD squeezes out the in-chunk silence when it
+        returns timestamps, so applying the chunk offset on top of the returned
+        values drifts the whole subtitle timeline. Both configurations must agree.
+        """
+        vad_segments = [
+            {"start": 0, "end": 48_000},
+            {"start": 52_000, "end": 92_000},
+        ]
+
+        def collect(vad_filter: bool):
+            inference = Inference.__new__(Inference)
+            inference.generation_config = {
+                "language": "ja",
+                "task": "translate",
+                "vad_filter": vad_filter,
+                "vad_parameters": {"threshold": 0.5},
+            }
+            inference.smart_split_options = infer_module.SmartSplitOptions(
+                enabled=True, target_chunk_duration_s=3.0
+            )
+            inference.vad_manager = mock.Mock()
+            inference.vad_manager.get_speech_timestamps.return_value = list(vad_segments)
+
+            class FakeModel:
+                def __init__(self) -> None:
+                    self.calls = []
+
+                def transcribe(self, audio, **config):
+                    self.calls.append(dict(config))
+                    in_chunk = len(audio) / 16_000
+                    clips = config.get("clip_timestamps") or [{"start": 0.0, "end": in_chunk}]
+                    # Both paths emit voiced audio only and rebase it to 0, so the
+                    # returned span is the voiced length whichever path produced it.
+                    speech_end = min(in_chunk, 2.5)
+                    return [mock.Mock(start=0.0, end=speech_end, text="x")], mock.Mock(
+                        duration=in_chunk, duration_after_vad=speech_end
+                    )
+
+            model = FakeModel()
+            with mock.patch.object(infer_module, "decode_audio", return_value=[0.0] * 96_000):
+                segments, _info = inference._transcribe_smart_chunks(
+                    model, mock.Mock(audio_path="audio.mp3")
+                )
+            return segments, model.calls
+
+        segments, calls = collect(vad_filter=True)
+
+        self.assertEqual(len(segments), 2)
+        # Chunk 2 starts at 3.0s, so its clip must be expressed in chunk-relative time.
+        second_clip = calls[1]["clip_timestamps"]
+        # The second chunk's speech starts 0.25s after the split point, so the
+        # first clip starts 0.25s after the chunk start.
+        self.assertEqual(second_clip[0]["start"], 0.25)
+        self.assertAlmostEqual(second_clip[0]["end"], 2.75, places=3)
+        # Chunk 2 starts at 3.0s and its speech ends 2.5s later.
+        self.assertEqual(segments[1].start, 3_000)
+        self.assertEqual(segments[1].end, 5_500)
 
 
 if __name__ == "__main__":

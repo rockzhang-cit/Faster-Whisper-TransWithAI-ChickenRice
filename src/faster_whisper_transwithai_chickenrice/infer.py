@@ -405,6 +405,32 @@ def create_contiguous_chunks(
     return chunks
 
 
+def clips_by_chunk(spans: list[SpeechSpan], chunks: list[AudioChunk]) -> dict[int, list[dict[str, float]]]:
+    """Express the voiced spans of every chunk in chunk-relative seconds.
+
+    faster-whisper's internal VAD removes the silence inside each chunk before it
+    returns timestamps, so every in-chunk offset has to be re-mapped on top of the
+    chunk start. Passing the pre-computed voiced clips instead keeps the returned
+    timestamps in the chunk's own time base, which makes the plain
+    ``chunk.start + segment.start`` offset arithmetic below exact.
+    """
+    clips: dict[int, list[dict[str, float]]] = {chunk.index: [] for chunk in chunks}
+
+    for chunk in chunks:
+        for span in spans:
+            start = max(span.start, chunk.start)
+            end = min(span.end, chunk.end)
+            if end - start <= 0:
+                continue
+            relative_start = round(start - chunk.start, 3)
+            relative_end = round(end - chunk.start, 3)
+            if relative_end <= relative_start:
+                continue
+            clips[chunk.index].append({"start": relative_start, "end": relative_end})
+
+    return {index: chunk_clips for index, chunk_clips in clips.items() if chunk_clips}
+
+
 def _max_segment_end(start: int, end: int, max_duration_ms: int | None) -> int:
     if max_duration_ms is None or max_duration_ms <= 0:
         return end
@@ -863,15 +889,18 @@ class Inference:
 
         return audio, config, duration_after_vad
 
-    def _plan_smart_chunks(self, audio_path: str) -> tuple[Any, list[AudioChunk], float | None]:
+    def _detect_smart_chunks(
+        self, audio_path: str
+    ) -> tuple[Any, list[AudioChunk], float | None, dict[int, list[dict[str, float]]]]:
+        """Decode the audio and plan contiguous chunks plus their voiced clips."""
         audio = decode_audio(audio_path, sampling_rate=WHISPER_SAMPLING_RATE)
         duration = len(audio) / WHISPER_SAMPLING_RATE
 
         if not self.smart_split_options.enabled or not self.generation_config.get("vad_filter"):
-            return audio, [AudioChunk(0, 0.0, duration)], None
+            return audio, [AudioChunk(0, 0.0, duration)], None, {}
 
         if self.vad_manager is None:
-            return audio, [AudioChunk(0, 0.0, duration)], None
+            return audio, [AudioChunk(0, 0.0, duration)], None, {}
 
         vad_parameters = self.generation_config.get("vad_parameters") or {}
         vad_segments = self.vad_manager.get_speech_timestamps(
@@ -893,13 +922,30 @@ class Inference:
             chunks = [AudioChunk(0, 0.0, duration)]
         logger.info("Smart VAD split planned %s chunk(s)", len(chunks))
 
-        return audio, chunks, duration_after_vad
+        return audio, chunks, duration_after_vad, clips_by_chunk(spans, chunks)
 
     def _transcribe_standard(self, model, audio_input, transcription_config):
         return model.transcribe(audio_input, **transcription_config)
 
+    @staticmethod
+    def _chunk_clip_timestamps(
+        chunk: AudioChunk, chunk_clips: dict[int, list[dict[str, float]]]
+    ) -> list[dict[str, float]] | None:
+        """Build chunk-relative clips, or None when the speech reaches the chunk end.
+
+        ``create_contiguous_chunks`` splits inside a silence gap, so the last
+        voiced span of a chunk almost always ends on the split point. A clip that
+        runs exactly to the chunk end is not reached by whisper, which would drop
+        the speech right before the split, so those chunks stay on the internal
+        VAD.
+        """
+        clips = chunk_clips.get(chunk.index)
+        if clips and clips[-1]["end"] < chunk.duration_s - 1e-3:
+            return [dict(clip) for clip in clips]
+        return None
+
     def _transcribe_smart_chunks(self, model, task: InferenceTask) -> tuple[list[Segment], Any]:
-        audio, chunks, outer_duration_after_vad = self._plan_smart_chunks(task.audio_path)
+        audio, chunks, outer_duration_after_vad, chunk_clips = self._detect_smart_chunks(task.audio_path)
         duration = len(audio) / WHISPER_SAMPLING_RATE
         config = dict(self.generation_config)
         config.pop("clip_timestamps", None)
@@ -927,7 +973,20 @@ class Inference:
                 SubWriter.srt_timestamp(int(round(chunk.start * 1_000))),
                 SubWriter.srt_timestamp(int(round(chunk.end * 1_000))),
             )
-            chunk_segments_iter, chunk_info = model.transcribe(chunk_audio, **config)
+            chunk_config = dict(config)
+            chunk_clip = self._chunk_clip_timestamps(chunk, chunk_clips)
+            if chunk_clip is None:
+                # Every voiced span of this chunk ended on the predicted split
+                # point, so the clip variants cannot express it; whisper has to
+                # locate the speech inside the chunk itself.
+                chunk_config["vad_filter"] = True
+            else:
+                # The clips are already chunk-relative, so the timestamps whisper
+                # returns share the chunk's time base and only need the
+                # chunk offset added.
+                chunk_config["vad_filter"] = False
+                chunk_config["clip_timestamps"] = chunk_clip
+            chunk_segments_iter, chunk_info = model.transcribe(chunk_audio, **chunk_config)
             if hasattr(chunk_info, "duration_after_vad"):
                 inner_duration_after_vad += float(chunk_info.duration_after_vad)
                 has_inner_duration = True
