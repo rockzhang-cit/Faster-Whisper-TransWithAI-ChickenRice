@@ -930,7 +930,7 @@ class Inference:
     @staticmethod
     def _chunk_clip_timestamps(
         chunk: AudioChunk, chunk_clips: dict[int, list[dict[str, float]]]
-    ) -> list[dict[str, float]] | None:
+    ) -> list[float] | None:
         """Build chunk-relative clips, or None when the speech reaches the chunk end.
 
         ``create_contiguous_chunks`` splits inside a silence gap, so the last
@@ -938,10 +938,17 @@ class Inference:
         runs exactly to the chunk end is not reached by whisper, which would drop
         the speech right before the split, so those chunks stay on the internal
         VAD.
+
+        The spans are flattened into whisper's ``clip_timestamps`` layout
+        (``start0, end0, start1, end1, ...`` in seconds): ``WhisperModel.transcribe``
+        only understands that form, while the ``[{"start": ..., "end": ...}]`` form
+        belongs to ``BatchedInferencePipeline.transcribe`` and reaches
+        ``generate_segments`` as a dict, where ``round(ts * frames_per_second)``
+        raises ``TypeError``.
         """
         clips = chunk_clips.get(chunk.index)
         if clips and clips[-1]["end"] < chunk.duration_s - 1e-3:
-            return [dict(clip) for clip in clips]
+            return [bound for clip in clips for bound in (clip["start"], clip["end"])]
         return None
 
     def _transcribe_smart_chunks(self, model, task: InferenceTask) -> tuple[list[Segment], Any]:
@@ -975,6 +982,7 @@ class Inference:
             )
             chunk_config = dict(config)
             chunk_clip = self._chunk_clip_timestamps(chunk, chunk_clips)
+            clip_duration: float | None = None
             if chunk_clip is None:
                 # Every voiced span of this chunk ended on the predicted split
                 # point, so the clip variants cannot express it; whisper has to
@@ -986,8 +994,14 @@ class Inference:
                 # chunk offset added.
                 chunk_config["vad_filter"] = False
                 chunk_config["clip_timestamps"] = chunk_clip
+                clip_duration = sum(chunk_clip[i + 1] - chunk_clip[i] for i in range(0, len(chunk_clip), 2))
             chunk_segments_iter, chunk_info = model.transcribe(chunk_audio, **chunk_config)
-            if hasattr(chunk_info, "duration_after_vad"):
+            if clip_duration is not None:
+                # Whisper reports the whole chunk as "after VAD" when explicit
+                # clips are passed, so the voiced duration has to come from them.
+                inner_duration_after_vad += clip_duration
+                has_inner_duration = True
+            elif hasattr(chunk_info, "duration_after_vad"):
                 inner_duration_after_vad += float(chunk_info.duration_after_vad)
                 has_inner_duration = True
             chunk_offset_ms = int(round(chunk.start * 1_000))

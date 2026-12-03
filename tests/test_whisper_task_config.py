@@ -147,8 +147,57 @@ class SmartSplitTests(unittest.TestCase):
         self.assertIsNone(Inference._chunk_clip_timestamps(chunk, {}))
         self.assertEqual(
             Inference._chunk_clip_timestamps(chunk, {0: [{"start": 12.0, "end": 20.0}]}),
-            [{"start": 12.0, "end": 20.0}],
+            [12.0, 20.0],
         )
+        self.assertEqual(
+            Inference._chunk_clip_timestamps(
+                chunk,
+                {0: [{"start": 1.5, "end": 4.0}, {"start": 9.25, "end": 12.5}]},
+            ),
+            [1.5, 4.0, 9.25, 12.5],
+        )
+
+    def test_smart_chunk_clips_match_faster_whisper_clip_contract(self) -> None:
+        """WhisperModel.transcribe only accepts flat start/end pairs.
+
+        faster-whisper's ``generate_segments`` turns ``clip_timestamps`` into seek
+        points with ``round(ts * self.frames_per_second)``, so a dict entry raises
+        ``TypeError: unsupported operand type(s) for *: 'dict' and 'int'`` and the
+        whole run aborts. The batched pipeline is the only API that takes dicts.
+        """
+        inference = Inference.__new__(Inference)
+        inference.generation_config = {"vad_filter": True}
+        inference.smart_split_options = infer_module.SmartSplitOptions(enabled=True, target_chunk_duration_s=4.0)
+        inference.vad_manager = mock.Mock()
+        inference.vad_manager.get_speech_timestamps.return_value = [
+            {"start": 0, "end": 16_000},
+            {"start": 32_000, "end": 48_000},
+            {"start": 80_000, "end": 96_000},
+        ]
+
+        frames_per_second = 100.0
+        clips_seen: list[list[float]] = []
+        seek_points: list[list[int]] = []
+
+        class StrictModel:
+            def transcribe(self, audio, **config):
+                clips = config.get("clip_timestamps")
+                if clips is not None:
+                    # Exactly what faster-whisper does with clip_timestamps; a dict
+                    # entry raises TypeError here, as it did in the reported crash.
+                    seek_points.append([round(ts * frames_per_second) for ts in clips])
+                    clips_seen.append(list(clips))
+                return [mock.Mock(start=0.0, end=0.25, text="x")], mock.Mock(duration=1.0, duration_after_vad=0.25)
+
+        with mock.patch.object(infer_module, "decode_audio", return_value=[0.0] * 96_000):
+            inference._transcribe_smart_chunks(StrictModel(), mock.Mock(audio_path="audio.mp3"))
+
+        self.assertTrue(clips_seen, "expected at least one chunk to use pre-computed clips")
+        self.assertEqual(len(seek_points), len(clips_seen))
+        for clips in clips_seen:
+            self.assertEqual(len(clips) % 2, 0, "clips must stay paired start/end")
+            for timestamp in clips:
+                self.assertIsInstance(timestamp, float)
 
     def test_enforce_segment_timeline_caps_and_removes_overlaps(self) -> None:
         segments = [
@@ -196,7 +245,7 @@ class SmartSplitTests(unittest.TestCase):
         # The trailing chunk's speech stops 1s before the split point, so its
         # pre-computed clips replace the internal VAD.
         self.assertFalse(model.calls[0][1]["vad_filter"])
-        self.assertEqual(model.calls[0][1]["clip_timestamps"], [{"start": 0.0, "end": 1.0}])
+        self.assertEqual(model.calls[0][1]["clip_timestamps"], [0.0, 1.0])
         # Chunks whose speech reaches the split point fall back to the internal
         # VAD because a clip ending exactly on the chunk end is never reached.
         self.assertTrue(model.calls[1][1]["vad_filter"])
@@ -206,7 +255,10 @@ class SmartSplitTests(unittest.TestCase):
         self.assertEqual(segments[1], Segment(start=2_000, end=2_500, text="chunk 2"))
         self.assertEqual(segments[2], Segment(start=4_000, end=4_500, text="chunk 3"))
         self.assertEqual(info.duration, 5.0)
-        self.assertEqual(info.duration_after_vad, 1.5)
+        # 1.0s of explicit clips in chunk 1 plus 0.5s reported by each chunk that
+        # ran the internal VAD; whisper reports the whole chunk once clips are
+        # passed, so the clip path measures its own voiced duration.
+        self.assertEqual(info.duration_after_vad, 2.0)
 
     def test_smart_chunk_offsets_survive_internal_vad_remapping(self) -> None:
         """Segments from a chunk must land at chunk.start + in-chunk speech offset.
@@ -258,8 +310,8 @@ class SmartSplitTests(unittest.TestCase):
         second_clip = calls[1]["clip_timestamps"]
         # The second chunk's speech starts 0.25s after the split point, so the
         # first clip starts 0.25s after the chunk start.
-        self.assertEqual(second_clip[0]["start"], 0.25)
-        self.assertAlmostEqual(second_clip[0]["end"], 2.75, places=3)
+        self.assertAlmostEqual(second_clip[0], 0.25, places=3)
+        self.assertAlmostEqual(second_clip[1], 2.75, places=3)
         # Chunk 2 starts at 3.0s and its speech ends 2.5s later.
         self.assertEqual(segments[1].start, 3_000)
         self.assertEqual(segments[1].end, 5_500)
