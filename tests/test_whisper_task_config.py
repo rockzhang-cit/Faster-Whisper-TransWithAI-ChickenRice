@@ -136,18 +136,14 @@ class SmartSplitTests(unittest.TestCase):
 
         clips = clips_by_chunk(spans, chunks)
 
-        self.assertEqual(
-            clips[0], [{"start": 0.0, "end": 8.0}, {"start": 12.0, "end": 20.0}]
-        )
+        self.assertEqual(clips[0], [{"start": 0.0, "end": 8.0}, {"start": 12.0, "end": 20.0}])
         # The span crossing the split point is trimmed into the second chunk.
         self.assertEqual(clips[1], [{"start": 3.0, "end": 12.0}])
 
     def test_chunk_clip_timestamps_rejects_clip_ending_on_chunk_end(self) -> None:
         chunk = AudioChunk(0, 0.0, 23.0)
 
-        self.assertIsNone(
-            Inference._chunk_clip_timestamps(chunk, {0: [{"start": 12.0, "end": 23.0}]})
-        )
+        self.assertIsNone(Inference._chunk_clip_timestamps(chunk, {0: [{"start": 12.0, "end": 23.0}]}))
         self.assertIsNone(Inference._chunk_clip_timestamps(chunk, {}))
         self.assertEqual(
             Inference._chunk_clip_timestamps(chunk, {0: [{"start": 12.0, "end": 20.0}]}),
@@ -232,9 +228,7 @@ class SmartSplitTests(unittest.TestCase):
                 "vad_filter": vad_filter,
                 "vad_parameters": {"threshold": 0.5},
             }
-            inference.smart_split_options = infer_module.SmartSplitOptions(
-                enabled=True, target_chunk_duration_s=3.0
-            )
+            inference.smart_split_options = infer_module.SmartSplitOptions(enabled=True, target_chunk_duration_s=3.0)
             inference.vad_manager = mock.Mock()
             inference.vad_manager.get_speech_timestamps.return_value = list(vad_segments)
 
@@ -245,7 +239,6 @@ class SmartSplitTests(unittest.TestCase):
                 def transcribe(self, audio, **config):
                     self.calls.append(dict(config))
                     in_chunk = len(audio) / 16_000
-                    clips = config.get("clip_timestamps") or [{"start": 0.0, "end": in_chunk}]
                     # Both paths emit voiced audio only and rebase it to 0, so the
                     # returned span is the voiced length whichever path produced it.
                     speech_end = min(in_chunk, 2.5)
@@ -255,9 +248,7 @@ class SmartSplitTests(unittest.TestCase):
 
             model = FakeModel()
             with mock.patch.object(infer_module, "decode_audio", return_value=[0.0] * 96_000):
-                segments, _info = inference._transcribe_smart_chunks(
-                    model, mock.Mock(audio_path="audio.mp3")
-                )
+                segments, _info = inference._transcribe_smart_chunks(model, mock.Mock(audio_path="audio.mp3"))
             return segments, model.calls
 
         segments, calls = collect(vad_filter=True)
