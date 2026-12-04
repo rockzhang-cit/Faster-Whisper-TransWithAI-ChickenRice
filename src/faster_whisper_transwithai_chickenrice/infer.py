@@ -928,9 +928,7 @@ class Inference:
         return model.transcribe(audio_input, **transcription_config)
 
     @staticmethod
-    def _chunk_clip_timestamps(
-        chunk: AudioChunk, chunk_clips: dict[int, list[dict[str, float]]]
-    ) -> list[float] | None:
+    def _chunk_clip_timestamps(chunk: AudioChunk, chunk_clips: dict[int, list[dict[str, float]]]) -> list[float] | None:
         """Build chunk-relative clips, or None when the speech reaches the chunk end.
 
         ``create_contiguous_chunks`` splits inside a silence gap, so the last
